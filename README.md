@@ -403,13 +403,20 @@ parameter, i.e. **156 GB** for this model, against 93 GB of VRAM + RAM here (32 
 DDR4). It streams from NVMe at that point — the engine does read experts from disk — but at ~2-3 tok/s,
 which is why the format belongs to 2× 32 GB cards + 128 GB hosts.
 
-## Running an MXFP4 pack (image `0.2-mxfp4`, experimental)
+## Running an MXFP4 pack (image `0.2-mxfp4.4`, experimental)
 
-`xxdoman/maya-gfx906:0.2-mxfp4` is `0.1` plus both patches (`gfx906-deepseek4.patch`,
-`002-mxfp4-decode.patch`) — the only published image that can read MXFP4 expert blobs. Normal packs run on
-it exactly as on `0.1` (13.1/14.1 tok/s against 12.3/13.9 on the same two prompts), so it is a superset, not
-a fork. What it has never done is carry a real MXFP4 model: nobody has run one, because a 156 GB pack does
-not fit on the host this was built on. Treat it as a test build and expect to send back a log.
+`xxdoman/maya-gfx906:0.2-mxfp4.4` is `0.1` plus both patches (`gfx906-deepseek4.patch`,
+`002-mxfp4-decode.patch`) plus the packer from the engine's own commit — the only published image that can
+read MXFP4 expert blobs *and* build a pack this engine loads. Normal packs run on it exactly as on `0.1`
+(13.1/14.1 tok/s against 12.3/13.9 on the same two prompts), so it is a superset, not a fork. What it has
+never done is carry a real MXFP4 model: nobody has run one, because a 156 GB pack does not fit on the host
+this was built on. Treat it as a test build and expect to send back a log.
+
+**Use `.4`, not `.1`–`.3`, to build the pack too.** The older tags ship the base image's packer, which writes
+two rows this engine rejects (`unresolved weights: blk.N.indexer.proj.weight (f32)` and
+`pack: unknown shard ,shardB,shardC,` — both explained under *The packer had to come from the engine's own
+source* below). The engine does not fall back: a pack made with the old packer stays unloadable until it is
+rebuilt with `.4`.
 
 Step by step, from an empty `/models`:
 
@@ -420,14 +427,21 @@ for i in 00001 00002 00003 00004; do
   curl -LO "https://huggingface.co/bartowski/DeepSeek-V4-Flash-0731-GGUF/resolve/main/\
 DeepSeek-V4-Flash-0731-MXFP4/DeepSeek-V4-Flash-0731-MXFP4-$i-of-00004.gguf"
 done
+```
 
-# 2. the pack (dense.bin, index.txt, native_experts.txt, tokenizer/) from those shards
+Step 2 — the pack (`dense.bin`, `index.txt`, `native_experts.txt`, `tokenizer/`) from those shards — runs
+from an Abyss checkout, and the `iq_pack.py` it calls has to be this repo's (the image carries the same file
+at `/opt/strata/tools/iq_pack.py`):
+
+```sh
+git clone https://github.com/zephel01/Abyss && cd Abyss && git checkout v1.3.116
+cp /path/to/this/repo/tools/iq_pack.py tools/iq_pack.py      # only change vs upstream
 python3 tools/abyss_setup.py --model v4 --quant /models/abyss/mxfp4 --pack /models/abyss/0731-mxfp4
 ```
 
-Step 2 is the part nobody has run against MXFP4 — the pack builder is the same one that produced the IQ2_XXS
-pack, and an MXFP4 expert blob is a different type in `native_experts.txt` than it expected. If it refuses,
-the message is the useful part.
+It has now been run against a real MXFP4 file (issue #3): the packer accepts type 39 and builds, and the only
+warning is the two layers whose gate/up/down straddle shards. Everything that failed before that was the
+packer/engine version mismatch below.
 
 **The packer had to come from the engine's own source (issue #3).** The base image (`strata-mi50:0.2.9`) ships a
 packer from an older generation than the engine this image compiles from Abyss, and that mismatch broke two MXFP4
@@ -457,7 +471,7 @@ docker run --rm -it \
   --device /dev/kfd --device /dev/dri --group-add video --group-add render \
   --ulimit memlock=-1 \
   -e STRATA_GLM_RAM_GB=96 -v /models:/models \
-  --entrypoint /opt/strata/engine/strata xxdoman/maya-gfx906:0.2-mxfp4 \
+  --entrypoint /opt/strata/engine/strata xxdoman/maya-gfx906:0.2-mxfp4.4 \
   --glm-pack /models/abyss/0731-mxfp4 \
   --ple-gguf /models/abyss/mxfp4/DeepSeek-V4-Flash-0731-MXFP4-00004-of-00004.gguf \
   --tokens 671,6102,294,8760,344 --max-new 32 --max-context 1024
@@ -469,8 +483,13 @@ docker run --rm -d --name maya \
   -e DEFAULT_CONFIG=strata-dsv4-mxfp4.json \
   -v /models:/models -v maya-data:/data \
   -v "$PWD/maya/config/strata-dsv4-mxfp4.json:/opt/maya/defaults/strata-dsv4-mxfp4.json:ro" \
-  xxdoman/maya-gfx906:0.2-mxfp4
+  xxdoman/maya-gfx906:0.2-mxfp4.4
 ```
+
+One warning to expect and not chase: the packer prints `2 layer(s) have their gate/up/down in different
+shards: native_experts.txt v4`. That is the straddle row being written correctly — on bartowski's four-shard
+layout two layers cross a file boundary, and the row then names `gate_shard up_shard down_shard` explicitly.
+It is informational; the load fails only if those three names do not match the shard files beside the pack.
 
 Two details that cost an afternoon if you miss them. `--ple-gguf` wants the **dense** shard, the one with the
 embeddings and the tokenizer — for bartowski's layout that is `-00004-of-00004.gguf` (1220 tensors), while
