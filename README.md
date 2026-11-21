@@ -203,6 +203,23 @@ Two things worth knowing before tuning on a high-RAM host:
   stricter variant of the same idea — it refuses to start unless the tier holds every expert the VRAM
   does not (see `strata --help`).
 
+### MXFP4, end to end — the first run anybody has reported (`0.2-mxfp4.4`)
+
+Same box, same reporter, `bartowski/DeepSeek-V4-Flash-0731-MXFP4`, 156.38 GB in four shards, pack built by
+`tools/iq_pack.py` from this repo:
+
+| | |
+| --- | --- |
+| decode | 18.42 tok/s (54.28 ms/token): `vram hit 80.70%`, `ram fetches 1.31/tok`, `disk 0.04 waits/tok`, `cpu lane 54.40%/tok in 22.68 ms/tok` |
+| prefill | 3823 tokens in 27.0 s = **141 tok/s** (q8_1-activation MMQ, since the native-FP4 path is Blackwell-only) |
+| memory | ~62.3 GB VRAM across both cards, ~109 GB in the RAM tier, no OOM |
+| context | 5.5k prompt measured; the long-context run is still open |
+
+The number worth keeping is the comparison, not the absolute: 156 GB of MXFP4 decodes at **18.4 tok/s** where
+116 GB of IQ3_S decodes at **19.5** — 34% more bytes, ~6% fewer tokens per second. At an 80–89% VRAM hit the
+tier boundary, not the quant size, is what sets decode. What MXFP4 buys is 4.25 bpw of quality for IQ3_S speed,
+and it costs ~40 GB of VRAM + RAM to hold.
+
 ## The config is upstream's, not ours
 
 Nothing here re-documents the settings — the server, the config format and every key are upstream's:
@@ -496,9 +513,12 @@ embeddings and the tokenizer — for bartowski's layout that is `-00004-of-00004
 `-00001` through `-00003` are pure expert blobs (35 tensors each, all type 39). And the pack directory must
 contain a `tokenizer/` folder, because Maya reads it from the pack path, not from the shards.
 
-Known gaps in this build: **prefill has no quantised matmul for MXFP4** (`moe_mmq.cu` has no case 39), so a
-long prompt goes through whatever fallback the router picks — decode was the part that was ported first,
-because decode is what decides tokens per second. `--kv-resident` and `--spec` behave as on any other pack.
+Prefill is quantised for MXFP4 too, corrected against the engine rather than assumed: `src/prefill/moe_mmq.cu`
+in this revision lists `GGML_TYPE_MXFP4` in `supported()` and dispatches `mul_mat_q_case<GGML_TYPE_MXFP4>`. The
+*native-FP4 activation* path above it is guarded on Blackwell, so gfx906 takes the ordinary q8_1 activation
+MMQ — which is why the measured prefill on 2× MI50 (3823 tokens in 27.0 s, **141 tok/s**) sits in the same band
+as IQ3_S on the same box (150–200 tok/s) instead of collapsing to a float fallback. `--kv-resident` and `--spec`
+behave as on any other pack.
 
 If it falls over, these are the lines worth quoting back: `error:`/`glm pack:` at load, `glm router: prompt
 layer N invalid expert ID` at prefill, and the `glm stat:` line (vram hit, disk reads/token) at decode.
